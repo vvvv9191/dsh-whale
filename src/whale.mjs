@@ -3,8 +3,10 @@ import backgroundUrl from '../assets/harness-background.png';
 import { STORAGE_KEY, normalizeSettings, chooseAction, swimBounds, clampPosition, clamp, stepMotion } from './core.mjs';
 import { whaleArtwork, sprayArtwork, charmArtwork } from './artwork.mjs';
 const HOST_ID = 'dsh-whale-pet';
+const USAGE_URL = 'https://platform.deepseek.com/usage';
+const ACCOUNT_VERSION = '0.2.0-rc.2';
 
-export function mountWhale() {
+export function mountWhale(ctx) {
   if (document.getElementById(HOST_ID)) return;
   const host = document.createElement('div');
   host.id = HOST_ID;
@@ -18,9 +20,13 @@ export function mountWhale() {
   const whaleSVG = whaleArtwork('little-whale');
   shadow.innerHTML = `<style>${css}</style>
     <div class="pet" data-state="idle">
-      <button class="hit" aria-label="小蓝鲸，点击页面移动，双击掉头，点击鲸鱼互动" title="点击页面：小鲸鱼游到那里 · 双击掉头 · 拖动搬家 · 右键设置">
+      <button class="hit" aria-label="小蓝鲸，点击页面移动，双击查看余额，点击鲸鱼互动" title="点击页面：小鲸鱼游到那里 · 双击查看余额 · 拖动搬家 · 右键设置">
         <div class="float"><div class="direction"><div class="actor">${whaleSVG}${sprayArtwork()}${charmArtwork()}</div></div></div>
       </button>
+      <div class="tooltip" hidden role="status" aria-live="polite">
+        <span class="tt-label">剩余额度</span>
+        <span class="tt-value">…</span>
+      </div>
       <div class="effects" aria-hidden="true"></div>
        
       <button class="gear" aria-label="小蓝鲸设置" title="小蓝鲸设置" aria-expanded="false">⚙</button>
@@ -34,7 +40,7 @@ export function mountWhale() {
       <div class="scale-hints"><span>小小只</span><span>胖乎乎</span></div>
       <label class="toggle-row" for="whale-swim"><span>自由游动</span><input id="whale-swim" type="checkbox" /></label>
       <button class="hide">让小鲸鱼休息一下</button>
-      <p class="help">点击页面：游到指定位置<br/>双击鲸鱼掉头 · 拖动搬家 · 右键设置<br/>大小自动记住 · 方向键移动 / Enter 互动</p>
+      <p class="help">点击页面：游到指定位置<br/>双击鲸鱼查看余额明细 · 拖动搬家 · 右键设置<br/>大小自动记住 · 方向键移动 / Enter 互动</p>
     </section>
     <button class="restore" hidden aria-label="唤醒小蓝鲸" title="唤醒小蓝鲸">${whaleArtwork('restore-whale')}</button>
     `;
@@ -108,6 +114,7 @@ export function mountWhale() {
   const effects = $('.effects'), jet = $('.jet'), charms = $('.charms');
   const menu = $('.menu'), gear = $('.gear'), slider = $('input[type=range]');
   const swimming = $('input[type=checkbox]'), restore = $('.restore');
+  const tooltip = $('.tooltip'), tooltipValue = $('.tt-value');
   let position = { x: innerWidth - settings.size - 38, y: innerHeight * .57 };
   let target = { ...position }, destination = null, nextTarget = 0, facing = 1, frame = 0, previousTime = 0, trailAt = 0;
   let hover = false, focused = false, menuOpen = false, drag = null, suppressClick = false;
@@ -289,6 +296,55 @@ export function mountWhale() {
     if (!frame && !disposed && !document.hidden && !settings.hidden) { previousTime = 0; frame = requestAnimationFrame(tick); }
   }
 
+  // DeepSeek 账户余额 tooltip：悬停显示剩余额度（充值 + 赠金），双击打开 usage 明细。
+  let balance = null; // null=未加载 | {kind:'ready',total:Map<currency,number>} | {kind:'signed-out'} | {kind:'error'}
+  let balanceInflight = null;
+  const CURRENCY_SYMBOL = { CNY: '¥', USD: '$' };
+  const accountClient = () => ({
+    version: ACCOUNT_VERSION,
+    locale: (typeof navigator !== 'undefined' && navigator.language) || 'zh-CN',
+    timezoneOffsetSeconds: -new Date().getTimezoneOffset() * 60,
+  });
+  const sumWallets = wallets => {
+    const totals = new Map();
+    for (const wallet of wallets || []) {
+      const amount = Number(wallet?.balance) || 0;
+      totals.set(wallet.currency, (totals.get(wallet.currency) || 0) + amount);
+    }
+    return totals;
+  };
+  const formatTotal = totals => {
+    if (!totals.size) return '¥0.00';
+    return [...totals].map(([currency, amount]) => `${CURRENCY_SYMBOL[currency] || currency}${amount.toFixed(2)}`).join(' · ');
+  };
+  const renderTooltip = () => {
+    if (balance === null) tooltipValue.textContent = '加载中…';
+    else if (balance.kind === 'signed-out') tooltipValue.textContent = '未登录';
+    else if (balance.kind === 'error') tooltipValue.textContent = '获取失败';
+    else tooltipValue.textContent = formatTotal(balance.total);
+  };
+  async function refreshBalance() {
+    if (balanceInflight) return balanceInflight;
+    balanceInflight = (async () => {
+      try {
+        const result = await ctx.remote.account.getBalance(accountClient());
+        if (result && result.ok !== false && result.value != null && result.value.status === 'ready') {
+          balance = { kind: 'ready', total: sumWallets([...(result.value.value || []), ...(result.value.bonusWallets || [])]) };
+        } else if (result && result.ok !== false && result.value === null) {
+          balance = { kind: 'signed-out' };
+        } else {
+          balance = { kind: 'error' };
+        }
+      } catch {
+        balance = { kind: 'error' };
+      } finally {
+        balanceInflight = null;
+        if (hover && !disposed) renderTooltip();
+      }
+    })();
+    return balanceInflight;
+  }
+
   on(hit, 'click', event => {
     if (suppressClick && event.detail !== 0) { suppressClick = false; return; }
     interact();
@@ -297,10 +353,10 @@ export function mountWhale() {
     event.preventDefault();
     stopAction();
     clearParticles();
-    turnAround();
+    window.open(USAGE_URL, '_blank', 'noopener,noreferrer');
   });
-  on(pet, 'pointerenter', () => { hover = true; });
-  on(pet, 'pointerleave', () => { hover = false; });
+  on(pet, 'pointerenter', () => { hover = true; tooltip.hidden = false; renderTooltip(); refreshBalance(); });
+  on(pet, 'pointerleave', () => { hover = false; tooltip.hidden = true; });
   on(pet, 'focusin', () => { focused = shadow.activeElement?.matches(':focus-visible') ?? false; });
   on(pet, 'focusout', () => { focused = false; });
   on(hit, 'keydown', event => {
@@ -378,6 +434,7 @@ export function mountWhale() {
 
   syncSettings();
   start();
+  refreshBalance();
 
   // Provides an explicit cleanup for host integrations / development remounts.
   const dispose = () => {
